@@ -101,4 +101,10 @@ local `anvil` (Foundry required) from the first reachable public RPC, impersonat
 exercises the real router: approve, deposit, `DistributionDeposit`, partial and full
 `cancelDepositRequest`. It reads live mainnet state and sends no real transactions.
 
+## Releasing
+
+Bump `version` in `package.json` and update `CHANGELOG.md` in a PR. When it merges to `main`, the
+Release workflow publishes that version to npm (trusted publishing, with provenance) after approval
+of the `npm-publish` environment. Merges that do not change the version publish nothing.
+
 License: BSD-3-Clause. Security: see [SECURITY.md](SECURITY.md).
