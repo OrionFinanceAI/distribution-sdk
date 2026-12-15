@@ -3,12 +3,21 @@
 Minimal TypeScript SDK for calling `OrionDistributionRouter` on Ethereum mainnet, so deposits into
 Orion vaults carry a `distributorId` for offchain revenue sharing.
 
-> **Status: pre-release (not yet published to npm).** Mainnet router:
+> **Version 1.0.0.** Mainnet router:
 > [`0x004f0B5f9EA57e350aFEb9CD851FF776332969e8`](https://etherscan.io/address/0x004f0B5f9EA57e350aFEb9CD851FF776332969e8#code).
 > Other chains throw `OrionDistributionError` (`ROUTER_NOT_CONFIGURED`).
 
 - Core (`@orionfinanceai/distribution-sdk`): zero runtime dependencies.
 - `@orionfinanceai/distribution-sdk/viem`: optional peer dependency `viem` (^2).
+
+## Install
+
+```sh
+npm install @orionfinanceai/distribution-sdk
+npm install viem   # only if you use the /viem layer
+```
+
+Requires Node.js >=22.
 
 ## How it works
 

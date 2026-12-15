@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 - 2026-12-15
 
 - Core encoders (`encodeRequestDepositWithDistribution`, `encodeErc20Approve`, `buildDepositCalls`).
 - `./viem` layer: `orionDistributionActions` (`getDepositState`, `simulateDeposit`,
