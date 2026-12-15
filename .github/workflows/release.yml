@@ -1,0 +1,29 @@
+# NOT ACTIVE until approved: manual trigger only, no tag trigger.
+# Uses npm trusted publishing (OIDC); no long-lived token. Requires the trusted publisher to be
+# configured on npmjs.com for this repo + workflow before it can succeed.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "publish" to confirm'
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: inputs.confirm == 'publish'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck && pnpm lint && pnpm test && pnpm build
+      - run: npm publish --provenance --access public
