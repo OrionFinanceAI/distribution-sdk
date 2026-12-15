@@ -6,3 +6,4 @@
 - `./viem` layer: `orionDistributionActions` (`getDepositState`, `simulateDeposit`,
   `requestDepositWithDistribution`) and `distributorIdFromString`.
 - Mainnet router address configured; other chains throw until configured.
+- Requires Node.js >=22 (`engines.node`), matching what CI tests.
