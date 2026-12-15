@@ -135,7 +135,7 @@ describe('mainnet fork (anvil)', () => {
       assets: amount,
     });
     expect(approvalHash).toBeDefined();
-    const receipt = await pub.getTransactionReceipt({ hash });
+    const receipt = await pub.waitForTransactionReceipt({ hash });
     expect(receipt.status).toBe('success');
     const [ev] = parseEventLogs({
       abi: routerAbi,
