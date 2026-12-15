@@ -3,7 +3,7 @@
 Minimal TypeScript SDK for calling `OrionDistributionRouter` on Ethereum mainnet, so deposits into
 Orion vaults carry a `distributorId` for offchain revenue sharing.
 
-> **Version 1.0.0.** Mainnet router:
+> [npm](https://www.npmjs.com/package/@orionfinanceai/distribution-sdk) · **Version 1.0.1.** Mainnet router:
 > [`0x004f0B5f9EA57e350aFEb9CD851FF776332969e8`](https://etherscan.io/address/0x004f0B5f9EA57e350aFEb9CD851FF776332969e8#code).
 > Other chains throw `OrionDistributionError` (`ROUTER_NOT_CONFIGURED`).
 
