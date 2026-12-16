@@ -9,6 +9,7 @@ import {
   type Client,
   type Hex,
   type Transport,
+  getAddress,
   isAddress,
   isHex,
   keccak256,
@@ -23,7 +24,15 @@ import {
   waitForTransactionReceipt,
   writeContract,
 } from 'viem/actions';
-import { OrionDistributionError, buildDepositCalls, getRouterAddress, routerAbi } from './index.js';
+import {
+  DISTRIBUTION_DEPOSIT_TOPIC,
+  type DistributionDepositEvent,
+  OrionDistributionError,
+  buildDepositCalldata,
+  decodeDistributionDepositLog,
+  getRouterAddress,
+  routerAbi,
+} from './index.js';
 
 export * from './index.js';
 
@@ -50,7 +59,7 @@ export function distributorIdFromString(name: string): Hex {
   return keccak256(stringToHex(name));
 }
 
-export type PreflightIssue =
+export type PreflightIssueCode =
   | 'VAULT_NOT_REGISTERED'
   | 'VAULT_DECOMMISSIONING'
   | 'SYSTEM_NOT_IDLE'
@@ -59,17 +68,35 @@ export type PreflightIssue =
   | 'INSUFFICIENT_ALLOWANCE'
   | 'SIMULATION_REVERTED';
 
+/**
+ * Who an issue belongs to: the `payer` funds the deposit (balance, allowance), the `beneficiary`
+ * is the depositor of record (vault access gates, surfaced by the simulation), `vault` and
+ * `system` are protocol state. `unknown` is a reverted simulation whose cause is not attributable.
+ */
+export type PreflightParty = 'payer' | 'beneficiary' | 'vault' | 'system' | 'unknown';
+
+export interface PreflightIssue {
+  code: PreflightIssueCode;
+  party: PreflightParty;
+}
+
 export interface DepositState {
   router: Address;
   config: Address;
   asset: Address;
+  /** Account whose balance and allowance are read (`msg.sender` of the router call). */
+  payer: Address;
+  /** Depositor of record: owns the queued deposit. */
+  beneficiary: Address;
   isVault: boolean;
   isDecommissioning: boolean;
   isSystemIdle: boolean;
   minDepositAmount: bigint;
+  /** Underlying balance of the payer. */
   balance: bigint;
+  /** Allowance from the payer to the router. */
   allowance: bigint;
-  /** Existing queued (unsettled) deposit of `user` in this vault. */
+  /** Existing queued (unsettled) deposit of the beneficiary in this vault. */
   pendingDeposit: bigint;
 }
 
@@ -90,13 +117,20 @@ export interface ActionsOptions {
 
 export interface DepositParams {
   vault: Address;
-  /** Depositing account. Defaults to the client's account. */
-  user?: Address;
   assets: bigint;
+  /** Depositor of record. Defaults to the client's account. */
+  beneficiary?: Address;
   distributorId?: Hex;
 }
 
+export interface SimulateDepositParams extends DepositParams {
+  /** Account that funds the deposit. Defaults to the client's account. */
+  payer?: Address;
+}
+
 type AnyClient = Client<Transport, Chain | undefined, Account | undefined>;
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 function checksumOk(name: string, value: string): asserts value is Address {
   if (!isAddress(value)) {
@@ -116,19 +150,26 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
       }
       return value;
     };
-    const resolveUser = (user?: Address): Address => {
-      const value = user ?? client.account?.address;
-      if (!value) throw new OrionDistributionError('INVALID_ADDRESS', 'no user account available');
-      checksumOk('user', value);
+    const resolveParty = (name: 'payer' | 'beneficiary', given?: Address): Address => {
+      const value = given ?? client.account?.address;
+      if (!value) {
+        throw new OrionDistributionError('INVALID_ADDRESS', `no ${name} account available`);
+      }
+      checksumOk(name, value);
+      if (value.toLowerCase() === ZERO_ADDRESS) {
+        throw new OrionDistributionError('ZERO_ADDRESS', `${name} must not be the zero address`);
+      }
       return value;
     };
 
     const getDepositState = async (params: {
       vault: Address;
-      user?: Address;
+      beneficiary?: Address;
+      payer?: Address;
     }): Promise<DepositState> => {
       checksumOk('vault', params.vault);
-      const user = resolveUser(params.user);
+      const beneficiary = resolveParty('beneficiary', params.beneficiary);
+      const payer = resolveParty('payer', params.payer);
       const router = await resolveRouter();
       const config = await readContract(client, {
         address: router,
@@ -153,7 +194,9 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
         return {
           router,
           config,
-          asset: '0x0000000000000000000000000000000000000000',
+          asset: ZERO_ADDRESS,
+          payer,
+          beneficiary,
           isVault,
           isDecommissioning,
           isSystemIdle,
@@ -173,25 +216,27 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
           address: asset,
           abi: erc20Abi,
           functionName: 'balanceOf',
-          args: [user],
+          args: [payer],
         }),
         readContract(client, {
           address: asset,
           abi: erc20Abi,
           functionName: 'allowance',
-          args: [user, router],
+          args: [payer, router],
         }),
         readContract(client, {
           address: params.vault,
           abi: vaultAbi,
           functionName: 'pendingDepositOf',
-          args: [user],
+          args: [beneficiary],
         }),
       ]);
       return {
         router,
         config,
         asset,
+        payer,
+        beneficiary,
         isVault,
         isDecommissioning,
         isSystemIdle,
@@ -202,31 +247,43 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
       };
     };
 
-    const simulateDeposit = async (params: DepositParams): Promise<SimulateDepositResult> => {
-      const user = resolveUser(params.user);
+    const simulateDeposit = async (
+      params: SimulateDepositParams,
+    ): Promise<SimulateDepositResult> => {
+      const beneficiary = resolveParty('beneficiary', params.beneficiary);
+      const payer = resolveParty('payer', params.payer);
       const distributorId = resolveDistributor(params.distributorId);
-      const state = await getDepositState({ vault: params.vault, user });
+      const state = await getDepositState({ vault: params.vault, beneficiary, payer });
       const issues: PreflightIssue[] = [];
-      if (!state.isVault) issues.push('VAULT_NOT_REGISTERED');
-      if (state.isDecommissioning) issues.push('VAULT_DECOMMISSIONING');
-      if (!state.isSystemIdle) issues.push('SYSTEM_NOT_IDLE');
-      if (params.assets < state.minDepositAmount) issues.push('BELOW_MIN_DEPOSIT');
-      if (state.isVault && state.balance < params.assets) issues.push('INSUFFICIENT_BALANCE');
-      if (state.isVault && state.allowance < params.assets) issues.push('INSUFFICIENT_ALLOWANCE');
+      if (!state.isVault) issues.push({ code: 'VAULT_NOT_REGISTERED', party: 'vault' });
+      if (state.isDecommissioning) issues.push({ code: 'VAULT_DECOMMISSIONING', party: 'vault' });
+      if (!state.isSystemIdle) issues.push({ code: 'SYSTEM_NOT_IDLE', party: 'system' });
+      if (params.assets < state.minDepositAmount) {
+        issues.push({ code: 'BELOW_MIN_DEPOSIT', party: 'system' });
+      }
+      if (state.isVault && state.balance < params.assets) {
+        issues.push({ code: 'INSUFFICIENT_BALANCE', party: 'payer' });
+      }
+      if (state.isVault && state.allowance < params.assets) {
+        issues.push({ code: 'INSUFFICIENT_ALLOWANCE', party: 'payer' });
+      }
       // eth_call only when it can be meaningful: the router needs allowance to pull funds.
+      // Vault access gates (DepositNotAllowed / ShareHoldNotAllowed) are evaluated against the
+      // beneficiary and only surface here.
       if (issues.length === 0) {
-        const [, deposit] = buildDepositCalls({
+        const { deposit } = buildDepositCalldata({
           chainId: await resolveChainId(),
           vault: params.vault,
           distributorId,
           assets: params.assets,
           asset: state.asset,
+          beneficiary,
           unsafeRouterAddress: state.router,
         });
         try {
-          await call(client, { account: user, to: deposit.to, data: deposit.data });
+          await call(client, { account: payer, to: deposit.to, data: deposit.data });
         } catch (e) {
-          issues.push('SIMULATION_REVERTED');
+          issues.push({ code: 'SIMULATION_REVERTED', party: 'unknown' });
           return {
             ok: false,
             issues,
@@ -241,18 +298,18 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
     const requestDepositWithDistribution = async (
       params: DepositParams,
     ): Promise<{ hash: Hex; approvalHash?: Hex }> => {
-      const user = resolveUser(params.user);
-      const distributorId = resolveDistributor(params.distributorId);
+      // The payer is always the wallet account: the router spends only msg.sender's allowance.
       const account = client.account;
-      if (!account || account.address.toLowerCase() !== user.toLowerCase()) {
-        throw new OrionDistributionError(
-          'INVALID_ADDRESS',
-          'the client account must be the depositing user (the router credits msg.sender)',
-        );
+      if (!account) {
+        throw new OrionDistributionError('INVALID_ADDRESS', 'no wallet account available');
       }
-      const pre = await simulateDeposit({ ...params, user, distributorId });
-      const blocking = pre.issues.filter((i) => i !== 'INSUFFICIENT_ALLOWANCE');
-      if (blocking.length) throw new Error(`Deposit preflight failed: ${blocking.join(', ')}`);
+      const payer = resolveParty('payer');
+      const beneficiary = resolveParty('beneficiary', params.beneficiary);
+      const distributorId = resolveDistributor(params.distributorId);
+      const input = { ...params, beneficiary, payer, distributorId };
+      const pre = await simulateDeposit(input);
+      const blocking = pre.issues.filter((i) => i.code !== 'INSUFFICIENT_ALLOWANCE');
+      if (blocking.length) throw new Error(`Deposit preflight failed: ${formatIssues(blocking)}`);
       let approvalHash: Hex | undefined;
       if (pre.state.allowance < params.assets) {
         // Exact-amount approval, never unlimited.
@@ -266,8 +323,8 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
         });
         const receipt = await waitForTransactionReceipt(client, { hash: approvalHash });
         if (receipt.status !== 'success') throw new Error('Approval transaction reverted');
-        const again = await simulateDeposit({ ...params, user, distributorId });
-        if (!again.ok) throw new Error(`Deposit preflight failed: ${again.issues.join(', ')}`);
+        const again = await simulateDeposit(input);
+        if (!again.ok) throw new Error(`Deposit preflight failed: ${formatIssues(again.issues)}`);
       }
       const hash = await writeContract(client, {
         chain: client.chain,
@@ -275,11 +332,40 @@ export function orionDistributionActions(options: ActionsOptions = {}) {
         address: pre.state.router,
         abi: routerAbi,
         functionName: 'requestDepositWithDistribution',
-        args: [params.vault, distributorId, params.assets],
+        args: [params.vault, distributorId, params.assets, beneficiary],
       });
       return { hash, approvalHash };
     };
 
     return { getDepositState, simulateDeposit, requestDepositWithDistribution };
   };
+}
+
+const formatIssues = (issues: PreflightIssue[]) =>
+  issues.map((i) => `${i.code} (${i.party})`).join(', ');
+
+/**
+ * Decodes every `DistributionDeposit` log in `logs` (e.g. `receipt.logs`) into the normalized
+ * indexer shape (checksummed addresses), skipping other events. Pass `router` to keep only logs emitted by that address;
+ * without it, lookalike events from other contracts are included. Uses the core decoder, so it
+ * does not depend on newer viem log-parsing helpers.
+ */
+export function decodeDistributionDepositLogs(
+  logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[],
+  options: { router?: Address } = {},
+): DistributionDepositEvent[] {
+  const router = options.router?.toLowerCase();
+  return logs
+    .filter(
+      (l) =>
+        l.topics[0]?.toLowerCase() === DISTRIBUTION_DEPOSIT_TOPIC &&
+        (!router || l.address.toLowerCase() === router),
+    )
+    .map((l) => decodeDistributionDepositLog(l))
+    .map((e) => ({
+      ...e,
+      vault: getAddress(e.vault),
+      beneficiary: getAddress(e.beneficiary),
+      payer: getAddress(e.payer),
+    }));
 }
