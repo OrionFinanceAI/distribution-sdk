@@ -9,11 +9,11 @@ import {
   type Client,
   type Hex,
   type Transport,
+  getAddress,
   isAddress,
   isHex,
   keccak256,
   parseAbi,
-  parseEventLogs,
   size,
   stringToHex,
 } from 'viem';
@@ -25,9 +25,11 @@ import {
   writeContract,
 } from 'viem/actions';
 import {
+  DISTRIBUTION_DEPOSIT_TOPIC,
   type DistributionDepositEvent,
   OrionDistributionError,
   buildDepositCalldata,
+  decodeDistributionDepositLog,
   getRouterAddress,
   routerAbi,
 } from './index.js';
@@ -344,21 +346,26 @@ const formatIssues = (issues: PreflightIssue[]) =>
 
 /**
  * Decodes every `DistributionDeposit` log in `logs` (e.g. `receipt.logs`) into the normalized
- * indexer shape. Pass `router` to keep only logs emitted by that address; without it, lookalike
- * events from other contracts are included.
+ * indexer shape (checksummed addresses), skipping other events. Pass `router` to keep only logs emitted by that address;
+ * without it, lookalike events from other contracts are included. Uses the core decoder, so it
+ * does not depend on newer viem log-parsing helpers.
  */
 export function decodeDistributionDepositLogs(
-  logs: Parameters<typeof parseEventLogs>[0]['logs'],
+  logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[],
   options: { router?: Address } = {},
 ): DistributionDepositEvent[] {
   const router = options.router?.toLowerCase();
-  return parseEventLogs({ abi: routerAbi, logs, eventName: 'DistributionDeposit' })
-    .filter((l) => !router || l.address.toLowerCase() === router)
-    .map((l) => ({
-      distributorId: l.args.distributorId,
-      vault: l.args.vault,
-      beneficiary: l.args.beneficiary,
-      payer: l.args.payer,
-      assets: l.args.assets,
+  return logs
+    .filter(
+      (l) =>
+        l.topics[0]?.toLowerCase() === DISTRIBUTION_DEPOSIT_TOPIC &&
+        (!router || l.address.toLowerCase() === router),
+    )
+    .map((l) => decodeDistributionDepositLog(l))
+    .map((e) => ({
+      ...e,
+      vault: getAddress(e.vault),
+      beneficiary: getAddress(e.beneficiary),
+      payer: getAddress(e.payer),
     }));
 }
