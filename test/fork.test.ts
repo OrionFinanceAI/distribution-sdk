@@ -1,21 +1,35 @@
-// Mainnet fork test against the real router, config and vaults, using a local anvil fork.
-// Forks mainnet from the first responding public RPC below (read-only requests for public chain
-// data). Requires `anvil` (Foundry) on PATH. Only local fork state is touched; no real
-// transactions are sent.
+// Mainnet fork tests against the real router, config and vaults, using a local anvil fork.
+// They check the SDK against the deployed contract (bytecode, custom errors, event layout) and
+// against on-chain state after real transactions. Forks mainnet from FORK_RPC_URL if set, otherwise
+// from the first working public RPC below (read-only requests for public chain data). Requires
+// `anvil` (Foundry) on PATH; the test fails loudly, it never skips. Only local fork state is
+// touched; no real transactions are sent.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Address,
+  BaseError,
+  ContractFunctionRevertedError,
   type PublicClient,
   createPublicClient,
   createTestClient,
   createWalletClient,
+  getAddress,
   http,
   parseAbi,
   parseEventLogs,
+  toEventSelector,
+  toFunctionSelector,
+  zeroAddress,
 } from 'viem';
 import { mainnet } from 'viem/chains';
-import { buildDepositCalls, getRouterAddress } from '../src/index.js';
+import {
+  DISTRIBUTION_DEPOSIT_TOPIC,
+  buildDepositCalldata,
+  buildDepositCalls,
+  decodeDistributionDepositLog,
+  getRouterAddress,
+} from '../src/index.js';
 import {
   decodeDistributionDepositLogs,
   distributorIdFromString,
@@ -30,19 +44,40 @@ const PUBLIC_RPCS = [
   'https://cloudflare-eth.com',
 ];
 
+// An RPC is usable only if it serves mainnet state for the router, which is what anvil will fork.
 async function pickPublicRpc(): Promise<string> {
-  for (const url of PUBLIC_RPCS) {
+  const candidates = process.env.FORK_RPC_URL ? [process.env.FORK_RPC_URL] : PUBLIC_RPCS;
+  for (const url of candidates) {
     try {
-      const chainId = await createPublicClient({
-        transport: http(url, { timeout: 8_000 }),
-      }).getChainId();
-      if (chainId === 1) return url;
+      const client = createPublicClient({ transport: http(url, { timeout: 8_000 }) });
+      if ((await client.getChainId()) !== 1) continue;
+      const code = await client.getCode({ address: getRouterAddress(1) });
+      if (code && code !== '0x') return url;
     } catch {
       // try the next one
     }
   }
-  throw new Error('no public mainnet RPC reachable');
+  throw new Error('no mainnet RPC with router state reachable (set FORK_RPC_URL to use your own)');
 }
+
+/** Resolves the custom error a call reverts with, so tests assert on the ABI, not on strings. */
+async function revertedWith(call: Promise<unknown>) {
+  try {
+    await call;
+  } catch (e) {
+    const reverted =
+      e instanceof BaseError ? e.walk((x) => x instanceof ContractFunctionRevertedError) : null;
+    if (reverted instanceof ContractFunctionRevertedError) {
+      return { name: reverted.data?.errorName, args: reverted.data?.args };
+    }
+    throw e;
+  }
+  throw new Error('expected the call to revert');
+}
+
+const signature = (item: { name: string; inputs: readonly { type: string }[] }) =>
+  `${item.name}(${item.inputs.map((i) => i.type).join(',')})`;
+
 const HOLDER: Address = '0x37305B1cD40574E4C5Ce33f8e8306Be057fD7341'; // USDC holder to impersonate
 const PORT = 18545 + Math.floor(Math.random() * 1000);
 const RPC = `http://127.0.0.1:${PORT}`;
@@ -56,6 +91,7 @@ const vaultAbi = parseAbi([
 ]);
 const erc20Abi = parseAbi([
   'function balanceOf(address) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
   'function approve(address spender, uint256 amount) returns (bool)',
 ]);
 
@@ -87,17 +123,43 @@ describe('mainnet fork (anvil)', () => {
       orionDistributionActions({ distributorId: id }),
     );
 
+  const pending = (who: Address) =>
+    pub.readContract({
+      address: vault,
+      abi: vaultAbi,
+      functionName: 'pendingDepositOf',
+      args: [who],
+    });
+  const tokenBalance = (token: Address, who: Address) =>
+    pub.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [who] });
+  const allowanceOf = (token: Address, owner: Address, spender: Address) =>
+    pub.readContract({
+      address: token,
+      abi: erc20Abi,
+      functionName: 'allowance',
+      args: [owner, spender],
+    });
+
   beforeAll(async () => {
     const forkUrl = await pickPublicRpc();
     anvil = spawn('anvil', ['--fork-url', forkUrl, '--port', String(PORT), '--silent'], {
       stdio: 'ignore',
     });
+    const spawnError = new Promise<never>((_, reject) =>
+      anvil.once('error', (e) =>
+        reject(new Error(`cannot start anvil (is Foundry installed?): ${e}`)),
+      ),
+    );
+    spawnError.catch(() => undefined); // surfaced by the readiness loop below
     pub = createPublicClient({ chain: mainnet, transport: http(RPC) });
     for (let i = 0; ; i++) {
       try {
         await pub.getChainId();
         break;
       } catch (e) {
+        if (anvil.exitCode !== null || anvil.killed || anvil.pid === undefined) {
+          throw new Error('anvil is not running (is Foundry installed and on PATH?)');
+        }
         if (i > 60) throw e;
         await new Promise((r) => setTimeout(r, 500));
       }
@@ -147,13 +209,97 @@ describe('mainnet fork (anvil)', () => {
     expect(r.issues).toContainEqual({ code: 'VAULT_NOT_REGISTERED', party: 'vault' });
   });
 
-  it('approves exactly and deposits via the viem action; emits DistributionDeposit', async () => {
-    const before = await pub.readContract({
-      address: vault,
-      abi: vaultAbi,
-      functionName: 'pendingDepositOf',
-      args: [HOLDER],
+  describe('SDK matches the deployed contract', () => {
+    it('router bytecode contains every selector and the event topic of the SDK ABI', async () => {
+      const code = (await pub.getCode({ address: getRouterAddress(1) }))!.toLowerCase();
+      expect(code.length).toBeGreaterThan(2);
+      for (const item of routerAbi) {
+        if (item.type === 'function' || item.type === 'error') {
+          const selector = toFunctionSelector(signature(item)).slice(2);
+          expect(code, `${item.type} ${item.name} is not in the deployed bytecode`).toContain(
+            selector,
+          );
+        }
+      }
+      const topic = toEventSelector('DistributionDeposit(bytes32,address,address,address,uint256)');
+      expect(topic).toBe(DISTRIBUTION_DEPOSIT_TOPIC);
+      expect(code, 'event topic is not in the deployed bytecode').toContain(topic.slice(2));
     });
+
+    it('is wired to the config the SDK reads', async () => {
+      const s = await wallet().getDepositState({ vault });
+      expect(s.router).toBe(getAddress(getRouterAddress(1)));
+      const onchainConfig = await pub.readContract({
+        address: s.router,
+        abi: routerAbi,
+        functionName: 'config',
+      });
+      expect(onchainConfig).toBe(s.config);
+      expect((await pub.getCode({ address: s.config }))?.length).toBeGreaterThan(2);
+      expect(s.asset).not.toBe(zeroAddress);
+      expect((await pub.getCode({ address: s.asset }))?.length).toBeGreaterThan(2);
+    });
+
+    it('reverts with the custom errors of the SDK ABI', async () => {
+      const router = getRouterAddress(1);
+      // Raw ABI calls: the SDK itself refuses to encode these inputs.
+      const simulate = (args: readonly [Address, `0x${string}`, bigint, Address]) =>
+        pub.simulateContract({
+          account: HOLDER,
+          address: router,
+          abi: routerAbi,
+          functionName: 'requestDepositWithDistribution',
+          args,
+        });
+      expect(await revertedWith(simulate([vault, id, amount, zeroAddress]))).toMatchObject({
+        name: 'ZeroAddress',
+      });
+      expect(await revertedWith(simulate([zeroAddress, id, amount, HOLDER]))).toMatchObject({
+        name: 'ZeroAddress',
+      });
+      expect(await revertedWith(simulate([vault, id, 0n, HOLDER]))).toMatchObject({
+        name: 'ZeroAmount',
+      });
+      expect(await revertedWith(simulate([HOLDER, id, amount, HOLDER]))).toMatchObject({
+        name: 'VaultNotAllowed',
+        args: [HOLDER],
+      });
+    });
+
+    it('SDK preflight and the contract agree on a deposit the router would accept', async () => {
+      // Allowance is missing on a fresh fork, so the only issue is the payer's allowance. The
+      // call gets past every router check and reverts in the token's transferFrom, which is a
+      // plain string revert from the token, not one of the router's custom errors.
+      const r = await wallet().simulateDeposit({ vault, assets: amount });
+      expect(r.issues).toEqual([{ code: 'INSUFFICIENT_ALLOWANCE', party: 'payer' }]);
+      const { deposit } = buildDepositCalldata({
+        chainId: 1,
+        vault,
+        distributorId: id,
+        assets: amount,
+        asset: r.state.asset,
+        beneficiary: HOLDER,
+      });
+      const err = await revertedWith(
+        pub.simulateContract({
+          account: HOLDER,
+          address: deposit.to,
+          abi: routerAbi,
+          functionName: 'requestDepositWithDistribution',
+          args: [vault, id, amount, HOLDER],
+        }),
+      );
+      expect(err.name).toBe('Error');
+    });
+  });
+
+  it('approves exactly and deposits via the viem action; emits DistributionDeposit', async () => {
+    const router = getRouterAddress(1);
+    const { asset } = await wallet().getDepositState({ vault });
+    const pendingBefore = await pending(HOLDER);
+    const balanceBefore = await tokenBalance(asset, HOLDER);
+    expect(await allowanceOf(asset, HOLDER, router)).toBe(0n);
+
     const { hash, approvalHash } = await wallet().requestDepositWithDistribution({
       vault,
       assets: amount,
@@ -161,6 +307,8 @@ describe('mainnet fork (anvil)', () => {
     expect(approvalHash).toBeDefined();
     const receipt = await pub.waitForTransactionReceipt({ hash });
     expect(receipt.status).toBe('success');
+
+    // Event: both decoders agree with each other and with the contract's indexed layout.
     const [ev] = parseEventLogs({
       abi: routerAbi,
       logs: receipt.logs,
@@ -173,13 +321,97 @@ describe('mainnet fork (anvil)', () => {
       payer: HOLDER,
       assets: amount,
     });
-    const after = await pub.readContract({
+    const raw = receipt.logs.find((l) => l.topics[0] === DISTRIBUTION_DEPOSIT_TOPIC)!;
+    expect(raw.address.toLowerCase()).toBe(router.toLowerCase());
+    expect(raw.topics).toHaveLength(4); // topic0 + distributorId, vault, beneficiary indexed
+    expect(decodeDistributionDepositLog(raw)).toEqual({
+      distributorId: id,
+      vault: vault.toLowerCase(),
+      beneficiary: HOLDER.toLowerCase(),
+      payer: HOLDER.toLowerCase(),
+      assets: amount,
+    });
+    expect(decodeDistributionDepositLogs(receipt.logs, { router })).toEqual([
+      { distributorId: id, vault, beneficiary: HOLDER, payer: HOLDER, assets: amount },
+    ]);
+
+    // On-chain state: queued for the beneficiary, paid by the payer, nothing left on the router,
+    // and the exact-amount approval was fully consumed (never unlimited).
+    expect((await pending(HOLDER)) - pendingBefore).toBe(amount);
+    expect(balanceBefore - (await tokenBalance(asset, HOLDER))).toBe(amount);
+    expect(await tokenBalance(asset, router)).toBe(0n);
+    expect(await allowanceOf(asset, HOLDER, router)).toBe(0n);
+    expect(await allowanceOf(asset, router, vault)).toBe(0n);
+    const after = await wallet().getDepositState({ vault });
+    expect(after.pendingDeposit).toBe(pendingBefore + amount);
+    expect(after.balance).toBe(balanceBefore - amount);
+  }, 60_000);
+
+  it('beneficiary differs from payer: the beneficiary owns, can cancel and is refunded', async () => {
+    const BENEFICIARY = getAddress('0x00000000000000000000000000000000000b0b01');
+    const router = getRouterAddress(1);
+    const test = createTestClient({ mode: 'anvil', chain: mainnet, transport: http(RPC) });
+    await test.setBalance({ address: BENEFICIARY, value: 10n ** 18n });
+    const { asset } = await wallet().getDepositState({ vault });
+
+    const payerPending = await pending(HOLDER);
+    const payerBalance = await tokenBalance(asset, HOLDER);
+    expect(await pending(BENEFICIARY)).toBe(0n);
+
+    const pre = await wallet().simulateDeposit({
+      vault,
+      assets: amount,
+      beneficiary: BENEFICIARY,
+    });
+    expect(pre.state).toMatchObject({
+      payer: HOLDER,
+      beneficiary: BENEFICIARY,
+      pendingDeposit: 0n,
+    });
+
+    const { hash } = await wallet().requestDepositWithDistribution({
+      vault,
+      assets: amount,
+      beneficiary: BENEFICIARY,
+    });
+    const receipt = await pub.waitForTransactionReceipt({ hash });
+    expect(receipt.status).toBe('success');
+    expect(decodeDistributionDepositLogs(receipt.logs, { router })).toEqual([
+      { distributorId: id, vault, beneficiary: BENEFICIARY, payer: HOLDER, assets: amount },
+    ]);
+
+    // The beneficiary owns the queued deposit; the payer's queue is untouched but its tokens left.
+    expect(await pending(BENEFICIARY)).toBe(amount);
+    expect(await pending(HOLDER)).toBe(payerPending);
+    expect(payerBalance - (await tokenBalance(asset, HOLDER))).toBe(amount);
+
+    // The payer cannot cancel it (nothing queued for the payer beyond its own deposits).
+    await expect(
+      pub.simulateContract({
+        account: HOLDER,
+        address: vault,
+        abi: vaultAbi,
+        functionName: 'cancelDepositRequest',
+        args: [payerPending + 1n],
+      }),
+    ).rejects.toThrow();
+
+    // The beneficiary cancels and is refunded; the payer gets nothing back.
+    await test.impersonateAccount({ address: BENEFICIARY });
+    const cancelHash = await createWalletClient({
+      account: BENEFICIARY,
+      chain: mainnet,
+      transport: http(RPC),
+    }).writeContract({
       address: vault,
       abi: vaultAbi,
-      functionName: 'pendingDepositOf',
-      args: [HOLDER],
+      functionName: 'cancelDepositRequest',
+      args: [amount],
     });
-    expect(after - before).toBe(amount); // credited to the beneficiary, not the router
+    expect((await pub.waitForTransactionReceipt({ hash: cancelHash })).status).toBe('success');
+    expect(await pending(BENEFICIARY)).toBe(0n);
+    expect(await tokenBalance(asset, BENEFICIARY)).toBe(amount);
+    expect(payerBalance - (await tokenBalance(asset, HOLDER))).toBe(amount);
   }, 60_000);
 
   it('buildDepositCalls batch works when sent by the user', async () => {
@@ -192,13 +424,23 @@ describe('mainnet fork (anvil)', () => {
       asset: s.asset,
       beneficiary: HOLDER,
     });
-    const w = createWalletClient({ account: HOLDER, chain: mainnet, transport: http(RPC) });
-    const before = await pub.readContract({
-      address: vault,
-      abi: vaultAbi,
-      functionName: 'pendingDepositOf',
-      args: [HOLDER],
+    // The calldata-only helper and the batch builder describe the same two calls.
+    const cd = buildDepositCalldata({
+      chainId: 1,
+      vault,
+      distributorId: id,
+      assets: amount,
+      asset: s.asset,
+      beneficiary: HOLDER,
     });
+    expect([approve.to, approve.data, deposit.to, deposit.data]).toEqual([
+      cd.approval.to,
+      cd.approval.data,
+      cd.deposit.to,
+      cd.deposit.data,
+    ]);
+    const w = createWalletClient({ account: HOLDER, chain: mainnet, transport: http(RPC) });
+    const before = await pending(HOLDER);
     for (const c of [approve, deposit]) {
       const hash = await w.sendTransaction({ to: c.to, data: c.data, value: c.value });
       expect((await pub.waitForTransactionReceipt({ hash })).status).toBe('success');

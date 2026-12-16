@@ -173,9 +173,18 @@ pnpm check:abi <path/to/OrionDistributionRouter.json>   # ABI drift vs protocol-
 ```
 
 Unit tests run offline (viem layer against a mocked RPC). `test/fork.test.ts` forks mainnet with a
-local `anvil` (Foundry required) from the first reachable public RPC, impersonates a USDC holder and
-exercises the real router: approve, deposit, `DistributionDeposit`, a deposit made by an executor
-contract for a user, partial and full `cancelDepositRequest`. It reads live mainnet state and sends no real transactions.
+local `anvil` (Foundry required) from the first working public RPC (set `FORK_RPC_URL` to use your
+own) and runs against the real contracts, in CI and locally. It sends no real transactions. It checks:
+
+- the deployed router bytecode contains every selector, error and event topic of the SDK ABI, so ABI
+  drift fails the build;
+- the router's `config()` and the live vault state the SDK reads;
+- the router's custom-error reverts, decoded with the SDK ABI;
+- approve and deposit through the viem action and the calldata helpers, with on-chain assertions:
+  queued deposit, balances, exact-amount allowance consumed, nothing left on the router;
+- the `DistributionDeposit` log layout, decoded by both decoders;
+- a beneficiary different from the payer (owns, cancels, is refunded), an executor contract
+  depositing for a user, and partial and full `cancelDepositRequest`.
 
 ## Releasing
 
