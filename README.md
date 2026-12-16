@@ -3,8 +3,8 @@
 Minimal TypeScript SDK for calling `OrionDistributionRouter` on Ethereum mainnet, so deposits into
 Orion vaults carry a `distributorId` for offchain revenue sharing.
 
-> [npm](https://www.npmjs.com/package/@orionfinanceai/distribution-sdk) · **Version 1.0.1.** Mainnet router:
-> [`0x004f0B5f9EA57e350aFEb9CD851FF776332969e8`](https://etherscan.io/address/0x004f0B5f9EA57e350aFEb9CD851FF776332969e8#code).
+> [npm](https://www.npmjs.com/package/@orionfinanceai/distribution-sdk) · **Version 2.0.0.** Mainnet router:
+> [`0x29332aD874e1C2495f333F0869a678a6983b9F07`](https://etherscan.io/address/0x29332aD874e1C2495f333F0869a678a6983b9F07#code).
 > Other chains throw `OrionDistributionError` (`ROUTER_NOT_CONFIGURED`).
 
 - Core (`@orionfinanceai/distribution-sdk`): zero runtime dependencies.
@@ -21,11 +21,14 @@ Requires Node.js >=22.
 
 ## How it works
 
-The router pulls the underlying token from the caller with `transferFrom`, then queues the deposit
-in the vault for the caller. A deposit is therefore a batch of two calls:
+`requestDepositWithDistribution(vault, distributorId, assets, beneficiary)` pulls `assets` of the
+vault's underlying token from `msg.sender` (the **payer**) and queues the deposit in the vault for
+`beneficiary` (the **depositor of record**: owns the queued deposit, can cancel it, receives the
+shares). The payer and the beneficiary may differ, so an intermediary contract can deposit on
+behalf of a user. A deposit is a batch of two calls, both sent by the payer:
 
 1. `asset.approve(router, assets)` (exact amount, not unlimited)
-2. `router.requestDepositWithDistribution(vault, distributorId, assets)`
+2. `router.requestDepositWithDistribution(vault, distributorId, assets, beneficiary)`
 
 ```ts
 import { buildDepositCalls } from '@orionfinanceai/distribution-sdk';
@@ -33,9 +36,10 @@ import { buildDepositCalls } from '@orionfinanceai/distribution-sdk';
 const calls = buildDepositCalls({
   chainId: 1,
   vault, // Orion vault address
-  distributorId, // your bytes32 id, hardcoded in your app
+  distributorId, // your bytes32 id
   assets, // bigint, underlying units
   asset, // vault.asset()
+  beneficiary, // required: the user who owns the deposit. Zero address is rejected.
 });
 // EIP-5792: wallet_sendCalls({ calls }), or a Safe / ERC-4337 batch
 ```
@@ -51,42 +55,114 @@ import {
 const distributorId = distributorIdFromString('my-app'); // keccak256(utf8). Not a secret.
 const orion = walletClient.extend(orionDistributionActions({ distributorId }));
 
-const check = await orion.simulateDeposit({ vault, assets }); // { ok, issues, state }
-if (check.ok || check.issues.every((i) => i === 'INSUFFICIENT_ALLOWANCE')) {
-  await orion.requestDepositWithDistribution({ vault, assets });
+// `beneficiary` defaults to the wallet account. The wallet account is always the payer.
+const check = await orion.simulateDeposit({ vault, assets, beneficiary });
+// { ok, issues: [{ code, party }], state }
+const onlyAllowance = check.issues.every((i) => i.code === 'INSUFFICIENT_ALLOWANCE');
+if (check.ok || onlyAllowance) {
+  await orion.requestDepositWithDistribution({ vault, assets, beneficiary });
 }
 ```
 
 `simulateDeposit` checks vault registration, decommissioning, `isSystemIdle`, `minDepositAmount`,
-balance and allowance, then runs an `eth_call` of the deposit.
+balance and allowance, then runs an `eth_call` of the deposit from the payer. Each issue names the
+party it belongs to: `payer` (balance, allowance), `vault` and `system` (registration,
+decommissioning, idle, minimum), or `unknown` (a reverted simulation). The vault evaluates its
+access-control gates against the **beneficiary**, and only the simulation surfaces them
+(`DepositNotAllowed` / `ShareHoldNotAllowed`). `state` holds the payer's balance and allowance and
+the beneficiary's existing queued deposit.
+
+### Calldata only (intermediary integrations)
+
+`buildDepositCalldata` makes no sender assumptions. Whichever address calls the router is the
+payer, so it must hold the tokens and have approved the router.
+
+```ts
+import { buildDepositCalldata } from '@orionfinanceai/distribution-sdk';
+
+const { router, approval, deposit } = buildDepositCalldata({
+  chainId: 1,
+  vault,
+  distributorId,
+  assets,
+  asset,
+  beneficiary,
+});
+// approval: { to: asset, data, spender: router, amount: assets }
+// deposit:  { to: router, data }
+```
+
+### Reading the event
+
+```ts
+import { decodeDistributionDepositLog } from '@orionfinanceai/distribution-sdk';
+import { decodeDistributionDepositLogs } from '@orionfinanceai/distribution-sdk/viem';
+
+decodeDistributionDepositLog({ topics, data }); // zero-dependency, raw log
+decodeDistributionDepositLogs(receipt.logs, { router }); // viem logs, filtered by emitter
+// => { distributorId, vault, beneficiary, payer, assets }
+```
+
+`DistributionDeposit(bytes32 indexed distributorId, address indexed vault, address indexed
+beneficiary, address payer, uint256 assets)`. Always check the emitting address is the router:
+anyone can emit a lookalike event.
+
+## Recipes
+
+Only the aggregator-executor pattern is tested (a mainnet-fork test with a real executor
+contract, in `test/fork.test.ts`). The others are **untested sketches**, not tested against a real
+integration. In all of them the caller of the router is the payer and `beneficiary` is the user.
+
+**EOA, Safe, ERC-4337 (untested sketch).** The account is both payer and beneficiary. Send the
+two calls from `buildDepositCalls` as one batch (EIP-5792, Safe multisend, or a UserOperation
+batch) with `beneficiary` set to the account address.
+
+**Aggregator executor (covered by the fork test).** The user approves the executor for `assets`;
+the executor pulls the tokens, approves the router, and calls
+`requestDepositWithDistribution(vault, id, assets, user)`. The payer in the event is the
+executor, the beneficiary is the user, and only the user can cancel. Use `buildDepositCalldata`
+to build the router call inside your own flow.
+
+**Bridge destination call (untested sketch).** The receiver contract on mainnet holds the bridged
+tokens. In the destination call it approves the router and calls the router with the end user
+(decoded from the bridge message, not from `msg.sender`) as `beneficiary`. Reject a zero or
+unauthenticated beneficiary in your own contract before calling.
+
+**CoW-style hook (untested sketch).** A post-swap hook runs from a trampoline contract that
+receives the swap output. The hook approves the router and calls it with the order owner as
+`beneficiary`. Take the owner from the signed order, never from caller-supplied hook data.
+
+`distributorId` values in these docs (for example `'my-app'`) are fake demo strings. The library
+hardcodes no `distributorId`; use your own.
 
 ## Important limitations
 
-**The router credits `msg.sender`.** There is no beneficiary parameter. It works when the user's
-own account sends the call: EOAs, Safes, ERC-4337 smart accounts. It does **not** work through
-intermediary contracts (aggregator executors, bridge destination-call contracts, hook
-trampolines). The intermediary would be credited for the deposit instead of the end user.
-Verify the execution model of any integration before shipping it.
+**The beneficiary is trusted input.** The router does not authenticate who `beneficiary` is. An
+integration that takes it from untrusted data can queue a deposit for the wrong account (the payer
+still funds it, and only the beneficiary can cancel). Derive it from something the user signed or
+authenticated.
 
 **Deposits are asynchronous.** The vault queues the request; shares are minted when the Liquidity
-Orchestrator settles the epoch. Until then the user can cancel with `vault.cancelDepositRequest`.
-Cancellations are not attributed to a distributor onchain.
+Orchestrator settles the epoch. Until then the beneficiary can cancel with
+`vault.cancelDepositRequest`. Cancellations are not attributed to a distributor onchain.
 
 **Vault reverts pass through.** The vault can still reject a deposit (system not idle,
-decommissioning, below minimum, access-control gates `DepositNotAllowed` / `ShareHoldNotAllowed`,
-insufficient balance). The access-control gates are not checked by preflight; the `eth_call`
-simulation catches them.
+decommissioning, below minimum, access-control gates `DepositNotAllowed` / `ShareHoldNotAllowed`
+evaluated for the beneficiary, insufficient balance). The access-control gates are not checked by
+the state reads; the `eth_call` simulation catches them.
+
+**Mainnet only.** Only chain 1 is configured. Other chains throw `ROUTER_NOT_CONFIGURED`.
 
 ## What this does and does not guarantee
 
-- `distributorId` is **unauthenticated**: anyone can pass any value. Hardcode your own.
+- `distributorId` is **unauthenticated**: anyone can pass any value. Use your own.
 - The `DistributionDeposit` event is **not proof of retained capital**: a contract can deposit and
   cancel in one transaction. Attribution and revenue share are settled **offchain** from settled
   data, not from this event alone.
 - Using this SDK does not by itself guarantee attribution or earnings.
 - Address validation in core is shape-only. The viem layer additionally enforces EIP-55 checksums.
 - The router address is hardcoded per chain. `unsafeRouterAddress` exists for forks and tests
-  only; a wrong value sends the user's approval and funds to an arbitrary contract.
+  only; a wrong value sends the payer's approval and funds to an arbitrary contract.
 
 ## Development
 
@@ -98,13 +174,19 @@ pnpm check:abi <path/to/OrionDistributionRouter.json>   # ABI drift vs protocol-
 
 Unit tests run offline (viem layer against a mocked RPC). `test/fork.test.ts` forks mainnet with a
 local `anvil` (Foundry required) from the first reachable public RPC, impersonates a USDC holder and
-exercises the real router: approve, deposit, `DistributionDeposit`, partial and full
-`cancelDepositRequest`. It reads live mainnet state and sends no real transactions.
+exercises the real router: approve, deposit, `DistributionDeposit`, a deposit made by an executor
+contract for a user, partial and full `cancelDepositRequest`. It reads live mainnet state and sends no real transactions.
 
 ## Releasing
 
 Bump `version` in `package.json` and update `CHANGELOG.md` in a PR. When it merges to `main`, the
 Release workflow publishes that version to npm (trusted publishing, with provenance) after approval
 of the `npm-publish` environment. Merges that do not change the version publish nothing.
+
+After publishing a major version, deprecate the previous line:
+
+```sh
+npm deprecate "@orionfinanceai/distribution-sdk@1.x" "Abandoned router. Upgrade to 2.x (new router, required beneficiary)."
+```
 
 License: BSD-3-Clause. Security: see [SECURITY.md](SECURITY.md).

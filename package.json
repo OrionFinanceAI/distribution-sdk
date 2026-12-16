@@ -1,6 +1,6 @@
 {
   "name": "@orionfinanceai/distribution-sdk",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Minimal SDK to route Orion vault deposits through the OrionDistributionRouter with distributor attribution.",
   "license": "BSD-3-Clause",
   "repository": {

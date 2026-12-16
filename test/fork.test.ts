@@ -15,9 +15,13 @@ import {
   parseEventLogs,
 } from 'viem';
 import { mainnet } from 'viem/chains';
-import { getRouterAddress } from '../src/index.js';
-import { distributorIdFromString, orionDistributionActions, routerAbi } from '../src/viem.js';
-import { buildDepositCalls } from '../src/index.js';
+import { buildDepositCalls, getRouterAddress } from '../src/index.js';
+import {
+  decodeDistributionDepositLogs,
+  distributorIdFromString,
+  orionDistributionActions,
+  routerAbi,
+} from '../src/viem.js';
 
 const PUBLIC_RPCS = [
   'https://ethereum-rpc.publicnode.com',
@@ -50,7 +54,27 @@ const vaultAbi = parseAbi([
   'function cancelDepositRequest(uint256 amount)',
   'event DepositRequestCancelled(address indexed user, uint256 indexed amount)',
 ]);
-const erc20Abi = parseAbi(['function balanceOf(address) view returns (uint256)']);
+const erc20Abi = parseAbi([
+  'function balanceOf(address) view returns (uint256)',
+  'function approve(address spender, uint256 amount) returns (bool)',
+]);
+
+// Test-only executor, standing in for an aggregator executor or bridge receiver. Runtime bytecode
+// compiled with solc 0.8.34 from:
+//   contract Executor {
+//     function depositFor(address router, address vault, bytes32 id, address asset,
+//                         uint256 assets, address user) external {
+//       IERC20(asset).transferFrom(user, address(this), assets);   // user approved the executor
+//       IERC20(asset).approve(router, assets);
+//       IRouter(router).requestDepositWithDistribution(vault, id, assets, user);
+//     }
+//   }
+const EXECUTOR: Address = '0x00000000000000000000000000000000000E0001';
+const EXECUTOR_CODE =
+  '0x608060405234801561000f575f5ffd5b5060043610610029575f3560e01c8063da50609b1461002d575b5f5ffd5b6100476004803603810190610042919061027b565b610049565b005b8273ffffffffffffffffffffffffffffffffffffffff166323b872dd8230856040518463ffffffff1660e01b815260040161008693929190610322565b6020604051808303815f875af11580156100a2573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906100c6919061038c565b508273ffffffffffffffffffffffffffffffffffffffff1663095ea7b387846040518363ffffffff1660e01b81526004016101029291906103b7565b6020604051808303815f875af115801561011e573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610142919061038c565b508573ffffffffffffffffffffffffffffffffffffffff166337f4e445868685856040518563ffffffff1660e01b815260040161018294939291906103ed565b5f604051808303815f87803b158015610199575f5ffd5b505af11580156101ab573d5f5f3e3d5ffd5b50505050505050505050565b5f5ffd5b5f73ffffffffffffffffffffffffffffffffffffffff82169050919050565b5f6101e4826101bb565b9050919050565b6101f4816101da565b81146101fe575f5ffd5b50565b5f8135905061020f816101eb565b92915050565b5f819050919050565b61022781610215565b8114610231575f5ffd5b50565b5f813590506102428161021e565b92915050565b5f819050919050565b61025a81610248565b8114610264575f5ffd5b50565b5f8135905061027581610251565b92915050565b5f5f5f5f5f5f60c08789031215610295576102946101b7565b5b5f6102a289828a01610201565b96505060206102b389828a01610201565b95505060406102c489828a01610234565b94505060606102d589828a01610201565b93505060806102e689828a01610267565b92505060a06102f789828a01610201565b9150509295509295509295565b61030d816101da565b82525050565b61031c81610248565b82525050565b5f6060820190506103355f830186610304565b6103426020830185610304565b61034f6040830184610313565b949350505050565b5f8115159050919050565b61036b81610357565b8114610375575f5ffd5b50565b5f8151905061038681610362565b92915050565b5f602082840312156103a1576103a06101b7565b5b5f6103ae84828501610378565b91505092915050565b5f6040820190506103ca5f830185610304565b6103d76020830184610313565b9392505050565b6103e781610215565b82525050565b5f6080820190506104005f830187610304565b61040d60208301866103de565b61041a6040830185610313565b6104276060830184610304565b9594505050505056fea26469706673582212209906de41664d7cb79fd09654e53bb840ad4d4976b095fdc38369ce83a9cd8be864736f6c63430008220033' as const;
+const executorAbi = parseAbi([
+  'function depositFor(address router, address vault, bytes32 id, address asset, uint256 assets, address user)',
+]);
 
 describe('mainnet fork (anvil)', () => {
   let anvil: ChildProcess;
@@ -97,7 +121,7 @@ describe('mainnet fork (anvil)', () => {
       if (s.balance < a) continue;
       // Allowance is 0 on a fresh router, so only allowance may be reported as an issue.
       const r = await state.simulateDeposit({ vault: v, assets: a });
-      if (r.issues.every((i) => i === 'INSUFFICIENT_ALLOWANCE')) {
+      if (r.issues.every((i) => i.code === 'INSUFFICIENT_ALLOWANCE')) {
         vault = v;
         amount = a;
         break;
@@ -120,7 +144,7 @@ describe('mainnet fork (anvil)', () => {
 
   it('preflight flags a non-vault address', async () => {
     const r = await wallet().simulateDeposit({ vault: HOLDER, assets: amount });
-    expect(r.issues).toContain('VAULT_NOT_REGISTERED');
+    expect(r.issues).toContainEqual({ code: 'VAULT_NOT_REGISTERED', party: 'vault' });
   });
 
   it('approves exactly and deposits via the viem action; emits DistributionDeposit', async () => {
@@ -142,14 +166,20 @@ describe('mainnet fork (anvil)', () => {
       logs: receipt.logs,
       eventName: 'DistributionDeposit',
     });
-    expect(ev?.args).toEqual({ distributorId: id, vault, user: HOLDER, assets: amount });
+    expect(ev?.args).toEqual({
+      distributorId: id,
+      vault,
+      beneficiary: HOLDER,
+      payer: HOLDER,
+      assets: amount,
+    });
     const after = await pub.readContract({
       address: vault,
       abi: vaultAbi,
       functionName: 'pendingDepositOf',
       args: [HOLDER],
     });
-    expect(after - before).toBe(amount); // credited to the user (msg.sender), not the router
+    expect(after - before).toBe(amount); // credited to the beneficiary, not the router
   }, 60_000);
 
   it('buildDepositCalls batch works when sent by the user', async () => {
@@ -160,6 +190,7 @@ describe('mainnet fork (anvil)', () => {
       distributorId: id,
       assets: amount,
       asset: s.asset,
+      beneficiary: HOLDER,
     });
     const w = createWalletClient({ account: HOLDER, chain: mainnet, transport: http(RPC) });
     const before = await pub.readContract({
@@ -179,6 +210,76 @@ describe('mainnet fork (anvil)', () => {
       args: [HOLDER],
     });
     expect(after - before).toBe(amount);
+  }, 60_000);
+
+  it('an executor contract deposits for a user: the user, not the executor, owns the deposit', async () => {
+    const test = createTestClient({ mode: 'anvil', chain: mainnet, transport: http(RPC) });
+    await test.setCode({ address: EXECUTOR, bytecode: EXECUTOR_CODE });
+    const { asset } = await wallet().getDepositState({ vault });
+    const w = createWalletClient({ account: HOLDER, chain: mainnet, transport: http(RPC) });
+    const pending = (who: Address) =>
+      pub.readContract({
+        address: vault,
+        abi: vaultAbi,
+        functionName: 'pendingDepositOf',
+        args: [who],
+      });
+    const usdc = (who: Address) =>
+      pub.readContract({ address: asset, abi: erc20Abi, functionName: 'balanceOf', args: [who] });
+    const send = async (hash: Promise<`0x${string}`>) =>
+      pub.waitForTransactionReceipt({ hash: await hash });
+
+    // The user approves the executor (not the router). The executor then pays and calls the router.
+    await send(
+      w.writeContract({
+        address: asset,
+        abi: erc20Abi,
+        functionName: 'approve',
+        args: [EXECUTOR, amount],
+      }),
+    );
+    const userPending0 = await pending(HOLDER);
+    const userBal0 = await usdc(HOLDER);
+    const router = getRouterAddress(1);
+    const receipt = await send(
+      w.writeContract({
+        address: EXECUTOR,
+        abi: executorAbi,
+        functionName: 'depositFor',
+        args: [router, vault, id, asset, amount, HOLDER],
+      }),
+    );
+    expect(receipt.status).toBe('success');
+
+    // Event: payer is the executor, beneficiary is the user.
+    expect(decodeDistributionDepositLogs(receipt.logs, { router })).toEqual([
+      { distributorId: id, vault, beneficiary: HOLDER, payer: EXECUTOR, assets: amount },
+    ]);
+    // The user owns the queued deposit; the executor owns nothing and holds no funds.
+    expect((await pending(HOLDER)) - userPending0).toBe(amount);
+    expect(await pending(EXECUTOR)).toBe(0n);
+    expect(await usdc(EXECUTOR)).toBe(0n);
+    expect(userBal0 - (await usdc(HOLDER))).toBe(amount);
+
+    // Only the beneficiary can cancel; the refund goes to the user.
+    await expect(
+      pub.simulateContract({
+        account: EXECUTOR,
+        address: vault,
+        abi: vaultAbi,
+        functionName: 'cancelDepositRequest',
+        args: [amount],
+      }),
+    ).rejects.toThrow();
+    await send(
+      w.writeContract({
+        address: vault,
+        abi: vaultAbi,
+        functionName: 'cancelDepositRequest',
+        args: [amount],
+      }),
+    );
+    expect(await usdc(HOLDER)).toBe(userBal0);
   }, 60_000);
 
   it('lifecycle: partial cancel, full cancel, and over-cancel revert', async () => {

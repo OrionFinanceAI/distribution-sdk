@@ -1,9 +1,9 @@
 /**
  * Core of @orionfinanceai/distribution-sdk. Zero runtime dependencies.
  *
- * Builds calldata for OrionDistributionRouter. The router credits `msg.sender`, so these calls
- * must be sent by the end user's own account (EOA, Safe, ERC-4337 account), never via an
- * intermediary contract.
+ * Builds calldata for OrionDistributionRouter. The router pulls assets from `msg.sender` (the
+ * payer) and queues the deposit for an explicit `beneficiary`, so an intermediary contract can
+ * call it on behalf of a user.
  */
 
 export type Address = `0x${string}`;
@@ -35,6 +35,7 @@ export const routerAbi = [
       { name: 'vault', type: 'address' },
       { name: 'distributorId', type: 'bytes32' },
       { name: 'assets', type: 'uint256' },
+      { name: 'beneficiary', type: 'address' },
     ],
     outputs: [],
     stateMutability: 'nonpayable',
@@ -45,7 +46,8 @@ export const routerAbi = [
     inputs: [
       { name: 'distributorId', type: 'bytes32', indexed: true },
       { name: 'vault', type: 'address', indexed: true },
-      { name: 'user', type: 'address', indexed: true },
+      { name: 'beneficiary', type: 'address', indexed: true },
+      { name: 'payer', type: 'address', indexed: false },
       { name: 'assets', type: 'uint256', indexed: false },
     ],
     anonymous: false,
@@ -62,16 +64,18 @@ export const routerAbi = [
 ] as const;
 
 /**
- * Hardcoded router address per chain id. Mainnet deployment: tx
- * 0x8da6cac4c03abb433b4bb4195811e62b4fd04c448750ebfd36bfacdad5290725, verified on Etherscan.
- * Its `config()` is OrionConfig 0xAba49f4eb48659fCb1f891b55D7a7b835C05af5E.
+ * Hardcoded router address per chain id (EIP-55 checksummed). Ethereum mainnet deployment,
+ * verified source: https://etherscan.io/address/0x29332aD874e1C2495f333F0869a678a6983b9F07#code
  */
 export const ROUTER_ADDRESSES: Partial<Record<number, Address>> = {
-  1: '0x004f0B5f9EA57e350aFEb9CD851FF776332969e8',
+  1: '0x29332aD874e1C2495f333F0869a678a6983b9F07',
 };
 
-/** 4-byte selector of `requestDepositWithDistribution(address,bytes32,uint256)`. */
-export const REQUEST_DEPOSIT_WITH_DISTRIBUTION_SELECTOR: Hex = '0x8ce9a1eb';
+/** 4-byte selector of `requestDepositWithDistribution(address,bytes32,uint256,address)`. */
+export const REQUEST_DEPOSIT_WITH_DISTRIBUTION_SELECTOR: Hex = '0x37f4e445';
+/** topic0 of `DistributionDeposit(bytes32,address,address,address,uint256)`. */
+export const DISTRIBUTION_DEPOSIT_TOPIC: Hex =
+  '0x9eee9ed16f91e74c531d2cd74228334a81b87114509095a185f90b4af5713677';
 /** 4-byte selector of ERC-20 `approve(address,uint256)`. */
 export const ERC20_APPROVE_SELECTOR: Hex = '0x095ea7b3';
 
@@ -83,7 +87,8 @@ export type ErrorCode =
   | 'INVALID_ADDRESS'
   | 'ZERO_ADDRESS'
   | 'INVALID_AMOUNT'
-  | 'INVALID_DISTRIBUTOR_ID';
+  | 'INVALID_DISTRIBUTOR_ID'
+  | 'INVALID_LOG';
 
 export class OrionDistributionError extends Error {
   readonly code: ErrorCode;
@@ -148,13 +153,15 @@ export function encodeRequestDepositWithDistribution(
   vault: Address,
   distributorId: Hex,
   assets: bigint,
+  beneficiary: Address,
 ): Hex {
   assertAddress('vault', vault);
   assertBytes32('distributorId', distributorId);
   assertAmount('assets', assets);
+  assertAddress('beneficiary', beneficiary);
   return `${REQUEST_DEPOSIT_WITH_DISTRIBUTION_SELECTOR}${word(vault.slice(2))}${word(
     distributorId.slice(2),
-  )}${word(assets.toString(16))}` as Hex;
+  )}${word(assets.toString(16))}${word(beneficiary.slice(2))}` as Hex;
 }
 
 export function encodeErc20Approve(spender: Address, amount: bigint): Hex {
@@ -174,7 +181,12 @@ export interface BuildDepositCallsParams {
   /** The vault's underlying token (read `vault.asset()`); the approve target. */
   asset: Address;
   /**
-   * UNSAFE: replaces the hardcoded router. A wrong address sends the user's approval and funds
+   * Depositor of record: owns the queued deposit, can cancel it and receives the shares. Typically
+   * the user's account, or the user on whose behalf an executor acts. Must not be the zero address.
+   */
+  beneficiary: Address;
+  /**
+   * UNSAFE: replaces the hardcoded router. A wrong address sends the payer's approval and funds
    * to an arbitrary contract. Only use for local forks/testing.
    */
   unsafeRouterAddress?: Address;
@@ -182,19 +194,94 @@ export interface BuildDepositCallsParams {
 
 /**
  * Returns `[approve(router, assets), requestDepositWithDistribution(...)]` for one atomic batch
- * (EIP-5792 `wallet_sendCalls`, Safe, ERC-4337). The approval is for the exact amount.
- * Both calls MUST be sent by the depositing user's own account.
+ * (EIP-5792 `wallet_sendCalls`, Safe, ERC-4337). The approval is for the exact amount. The sender
+ * of the batch is the payer (assets are pulled from it); `beneficiary` owns the queued deposit.
  */
 export function buildDepositCalls(params: BuildDepositCallsParams): [Call, Call] {
+  const { approval, deposit } = buildDepositCalldata(params);
+  return [
+    { to: approval.to, data: approval.data, value: 0n },
+    { to: deposit.to, data: deposit.data, value: 0n },
+  ];
+}
+
+export interface DepositCalldata {
+  /** The router the deposit call targets (and the ERC-20 spender). */
+  router: Address;
+  /** `asset.approve(router, assets)`. Whoever calls the router must be the one who approved it. */
+  approval: { to: Address; data: Hex; spender: Address; amount: bigint };
+  /** `router.requestDepositWithDistribution(vault, distributorId, assets, beneficiary)`. */
+  deposit: { to: Address; data: Hex };
+}
+
+/**
+ * Calldata only, with no sender assumptions, for aggregator, bridge and hook integrators who embed
+ * the router call in their own contract flow. The router pulls `assets` from whichever address
+ * calls it (`msg.sender`), so that address must hold the tokens and have approved `approval.spender`
+ * for at least `approval.amount`. The deposit is queued for `beneficiary`.
+ */
+export function buildDepositCalldata(params: BuildDepositCallsParams): DepositCalldata {
   const router = params.unsafeRouterAddress ?? getRouterAddress(params.chainId);
   assertAddress('router', router);
   assertAddress('asset', params.asset);
-  return [
-    { to: params.asset, data: encodeErc20Approve(router, params.assets), value: 0n },
-    {
-      to: router,
-      data: encodeRequestDepositWithDistribution(params.vault, params.distributorId, params.assets),
-      value: 0n,
+  return {
+    router,
+    approval: {
+      to: params.asset,
+      data: encodeErc20Approve(router, params.assets),
+      spender: router,
+      amount: params.assets,
     },
-  ];
+    deposit: {
+      to: router,
+      data: encodeRequestDepositWithDistribution(
+        params.vault,
+        params.distributorId,
+        params.assets,
+        params.beneficiary,
+      ),
+    },
+  };
+}
+
+/** Normalized `DistributionDeposit` shape for indexers. */
+export interface DistributionDepositEvent {
+  distributorId: Hex;
+  vault: Address;
+  /** Depositor of record (owns the queued deposit). */
+  beneficiary: Address;
+  /** Account that funded the deposit (`msg.sender` of the router call). */
+  payer: Address;
+  assets: bigint;
+}
+
+const topicToAddress = (topic: string): Address => `0x${topic.slice(-40)}` as Address;
+
+/**
+ * Decodes a raw `DistributionDeposit` log without any dependency. Throws `INVALID_LOG` if the log
+ * is not that event. Addresses are returned lowercase; check `log.address` against
+ * `getRouterAddress(chainId)` yourself, since anyone can emit a lookalike event.
+ */
+export function decodeDistributionDepositLog(log: {
+  topics: readonly Hex[];
+  data: Hex;
+}): DistributionDepositEvent {
+  const { topics, data } = log;
+  if (
+    topics.length !== 4 ||
+    topics[0]?.toLowerCase() !== DISTRIBUTION_DEPOSIT_TOPIC ||
+    !/^0x[0-9a-fA-F]{128}$/.test(data) ||
+    !topics.every(isBytes32) ||
+    !/^0x0{24}/.test(topics[2]!) ||
+    !/^0x0{24}/.test(topics[3]!)
+  ) {
+    throw new OrionDistributionError('INVALID_LOG', 'not a DistributionDeposit log');
+  }
+  return {
+    distributorId: topics[1]!.toLowerCase() as Hex,
+    vault: topicToAddress(topics[2]!.toLowerCase()),
+    beneficiary: topicToAddress(topics[3]!.toLowerCase()),
+    payer: `0x${data.slice(26, 66).toLowerCase()}` as Address,
+    assets: BigInt(`0x${data.slice(66)}`),
+  };
 }
