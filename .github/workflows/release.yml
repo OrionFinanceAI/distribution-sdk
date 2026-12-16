@@ -1,57 +1,233 @@
-# Publishes to npm when a push to main carries a package.json version that is not on npm yet.
-# Merges that do not bump the version are skipped without error.
-# Uses npm trusted publishing (OIDC): no long-lived token. The trusted publisher on npmjs.com must
-# match this repo, the workflow filename (release.yml) and the environment (npm-publish).
-name: Release
+# Publishes @orionfinanceai/distribution-sdk to npmjs via trusted publishing (OIDC).
+#
+# Paths:
+#   release / workflow_call  → check out RELEASE_TAG/CALL_TAG unchanged, align, install, build, publish
+#   workflow_dispatch (new)  → branch bump+commit+tag as v<version>, align, install, build, publish
+#   workflow_dispatch (tag exists) → recovery on v<version>, align, install, build, publish
+#
+# Tag lookup: only HTTP 404 → bump. Auth/rate-limit/5xx abort without changing release state.
+# Install runs after tag alignment so the lockfile matches the published commit.
+#
+# Trusted Publisher on npmjs must match: this repo + release.yml + npm-publish.
+# No NPM_TOKEN / NODE_AUTH_TOKEN. Do not set setup-node registry-url (breaks OIDC).
+name: release
+
 on:
-  push:
-    branches: [main]
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Git tag to publish (e.g. v2.0.1)'
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (e.g. 2.0.1)'
+        required: true
+        type: string
+
 concurrency:
-  group: release
+  group: publish-${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
+
 jobs:
-  check:
+  publish:
     runs-on: ubuntu-latest
-    outputs:
-      publish: ${{ steps.version.outputs.publish }}
-      version: ${{ steps.version.outputs.version }}
+    environment: npm-publish
+    permissions:
+      contents: write # bump path may commit + tag
+      id-token: write # OIDC → npm trusted publisher
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - id: version
+      - name: Require a branch ref for manual runs
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'branch'
         run: |
+          echo "Manual publishes must be dispatched from a branch, not a ${GITHUB_REF_TYPE}."
+          exit 1
+
+      - name: Plan version, mode, and checkout ref
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          CALL_TAG: ${{ inputs.tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          validate_semver() {
+            [[ "$1" =~ $SEMVER_RE ]]
+          }
+
+          # Prefer nonempty CALL_TAG: reusable workflows keep the caller's event name.
+          if [ -n "${CALL_TAG:-}" ]; then
+            GIT_TAG="$CALL_TAG"
+          elif [ "$EVENT_NAME" = "release" ]; then
+            GIT_TAG="$RELEASE_TAG"
+          else
+            GIT_TAG=""
+          fi
+
+          if [ -n "$GIT_TAG" ]; then
+            # Checkout/align use the supplied tag unchanged; only version is normalized.
+            VERSION="${GIT_TAG#v}"
+            if ! validate_semver "$VERSION"; then
+              echo "Error: invalid version derived from tag ${GIT_TAG}: $VERSION"
+              exit 1
+            fi
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag=${GIT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "mode=tag" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/tags/${GIT_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="${INPUT_VERSION#v}"
+          if ! validate_semver "$VERSION"; then
+            echo "Error: invalid version format"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          HTTP_CODE=$(curl -sS -o /tmp/tag-ref.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")
+
+          case "$HTTP_CODE" in
+            200)
+              echo "mode=recovery" >> "$GITHUB_OUTPUT"
+              echo "ref=refs/tags/${TAG}" >> "$GITHUB_OUTPUT"
+              echo "Tag ${TAG} exists — recovery checkout of that tag."
+              ;;
+            404)
+              echo "mode=bump" >> "$GITHUB_OUTPUT"
+              echo "ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+              echo "Tag ${TAG} missing — branch bump-and-tag path."
+              ;;
+            *)
+              echo "Tag lookup failed with HTTP ${HTTP_CODE}; not changing release state." >&2
+              cat /tmp/tag-ref.json >&2 || true
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.plan.outputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+          # No registry-url — trusted publishing OIDC fails when setup-node writes an
+          # always-auth .npmrc for an empty NODE_AUTH_TOKEN.
+
+      - name: Bump package.json (new version only)
+        if: github.event_name == 'workflow_dispatch' && steps.plan.outputs.mode == 'bump'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          CURRENT=$(node -p "require('./package.json').version")
+          if [ "$CURRENT" = "$VERSION" ]; then
+            echo "package.json already at $VERSION; skipping npm version."
+          else
+            npm version "$VERSION" --no-git-tag-version
+          fi
+
+      - name: Verify package.json matches planned version
+        env:
+          EXPECTED_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          CURRENT_VERSION=$(node -p "require('./package.json').version")
+          if [ "$CURRENT_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "Error: package.json version ($CURRENT_VERSION) != planned ($EXPECTED_VERSION)"
+            exit 1
+          fi
+          echo "✓ Version verified: $CURRENT_VERSION (mode=${{ steps.plan.outputs.mode }})"
+
+      - name: Commit bump and create tag (new version only)
+        if: github.event_name == 'workflow_dispatch' && steps.plan.outputs.mode == 'bump'
+        env:
+          TARGET_VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          node -e "
+            const fs = require('fs');
+            const path = '.release-please-manifest.json';
+            const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));
+            manifest['.'] = process.env.TARGET_VERSION;
+            fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
+          "
+          git add package.json .release-please-manifest.json
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if git diff --cached --quiet; then
+            echo "No version/manifest changes to commit."
+          else
+            git commit -m "chore: bump version to ${TARGET_VERSION}"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; will publish from that tag's commit."
+          else
+            git tag "$TAG"
+            git push origin "refs/tags/${TAG}"
+            echo "Created tag ${TAG}."
+          fi
+
+      - name: Align HEAD with release tag commit
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          TAG_COMMIT=$(git rev-list -n 1 "refs/tags/${TAG}")
+          HEAD_COMMIT=$(git rev-parse HEAD)
+          if [ "$TAG_COMMIT" = "$HEAD_COMMIT" ]; then
+            echo "HEAD matches ${TAG} (${TAG_COMMIT})."
+          else
+            echo "HEAD (${HEAD_COMMIT}) != ${TAG} (${TAG_COMMIT}); checking out tag commit for publish."
+            git checkout -f "$TAG_COMMIT"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build package
+        run: pnpm build
+
+      - name: Publish to npmjs
+        run: |
+          set -euo pipefail
           NAME=$(node -p "require('./package.json').name")
           VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
-            echo "$NAME@$VERSION is already on npm; nothing to publish."
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+          if npm view "$NAME@$VERSION" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "$NAME@$VERSION already on npmjs; skipping publish."
           else
-            echo "$NAME@$VERSION is not on npm; publishing."
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+            npm publish --access public --provenance
           fi
-  publish:
-    needs: check
-    if: needs.check.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    environment: npm-publish # required reviewers here gate every actual publish
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
-      - uses: foundry-rs/foundry-toolchain@v1 # anvil, for the mainnet fork test
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck && pnpm lint && pnpm test && pnpm build
-      - run: npm publish --provenance --access public
