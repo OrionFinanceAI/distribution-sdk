@@ -2,8 +2,8 @@
 #
 # Paths:
 #   release / dispatch-on-tag → prepare sets publish=true; publish job builds that tag
-#   workflow_dispatch on a branch (new version) → bump+tag, then re-dispatch publish on the tag
-#   workflow_dispatch on a branch (tag exists) → re-dispatch publish on the tag (recovery)
+#   workflow_dispatch on main (new version) → bump+tag, then re-dispatch publish on the tag
+#   workflow_dispatch on main (tag exists) → re-dispatch publish on the tag (recovery)
 #
 # release-please starts publish by dispatching this workflow on the tag (not workflow_call),
 # so npm Trusted Publisher stays registered as: this repo + release.yml + npm-publish.
@@ -100,7 +100,11 @@ jobs:
           fi
 
           if [ "$REF_TYPE" != "branch" ]; then
-            echo "Manual publishes must be dispatched from a branch or the release tag, not a ${REF_TYPE}."
+            echo "Manual publishes must be dispatched from main or the release tag, not a ${REF_TYPE}."
+            exit 1
+          fi
+          if [ "$REF_NAME" != "main" ]; then
+            echo "Manual branch publishes must be dispatched from main (got ${REF_NAME})."
             exit 1
           fi
 
