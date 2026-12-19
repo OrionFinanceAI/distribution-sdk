@@ -1,0 +1,6 @@
+# Marks this example as its own workspace root, separate from the SDK's.
+packages: []
+allowBuilds:
+  esbuild: false
+minimumReleaseAgeExclude:
+  - '@orionfinanceai/distribution-sdk@2.0.0'
