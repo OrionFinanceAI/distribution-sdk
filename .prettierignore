@@ -1,3 +1,6 @@
 dist
 coverage
 pnpm-lock.yaml
+
+# release-please owns this file; its list markers/blank lines disagree with Prettier
+CHANGELOG.md
